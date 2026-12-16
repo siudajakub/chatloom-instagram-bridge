@@ -50,12 +50,35 @@ func (mc *MessageConverter) wrapXMAPreviewImage(ctx context.Context, xma *slidet
 	if part == nil || part.URL == "" {
 		return nil
 	}
+	var reuseKey string
+	if source := xmaSourceKey(xma); source != "" {
+		reuseKey = source + ":preview"
+	}
 	return mc.wrapMedia(ctx, "xma preview image", 0, mediadl.ReuploadParams{
 		AttachmentType: table.AttachmentTypeImage,
 		URL:            part.URL,
 		PreviewWidth:   part.Width,
 		PreviewHeight:  part.Height,
+		ReuseKey:       reuseKey,
 	})
+}
+
+// xmaSourceKey is the Instagram media item a share points to, as
+// mediadl.MediaRefreshMeta.SourceKey names it after fetchXMA: every story
+// reply and every share of the same post gets one upload (mediadl/reuse.go).
+func xmaSourceKey(xma *slidetypes.XMAContent) string {
+	targetURL, err := url.Parse(xma.TargetURL)
+	if err != nil || targetURL == nil {
+		return ""
+	}
+	meta := &mediadl.MediaRefreshMeta{}
+	if strings.HasPrefix(targetURL.Path, "/stories/") && isNumeric(path.Base(targetURL.Path)) {
+		meta.StoryMediaID = path.Base(targetURL.Path)
+	} else if targetID, _ := strconv.ParseInt(xma.TargetID, 10, 64); targetID != 0 {
+		meta.XMATargetID = targetID
+		meta.CarouselMediaID = targetURL.Query().Get("carousel_share_child_media_id")
+	}
+	return meta.SourceKey()
 }
 
 func (mc *MessageConverter) wrapXMACaption(ctx context.Context, xma *slidetypes.XMAContent) *event.MessageEventContent {
@@ -399,12 +422,10 @@ func (mc *MessageConverter) wrapXMAItem(
 	var width, height int
 	var bestURL string
 	attachmentType := table.AttachmentTypeVideo
-	for _, video := range targetItem.VideoVersions {
-		if video.Width*video.Height > width*height {
-			bestURL = video.URL
-			width = video.Width
-			height = video.Height
-		}
+	if video, ok := mediadl.SelectSharedVideo(targetItem.VideoVersions); ok {
+		bestURL = video.URL
+		width = video.Width
+		height = video.Height
 	}
 	if bestURL == "" {
 		attachmentType = table.AttachmentTypeImage
@@ -416,6 +437,10 @@ func (mc *MessageConverter) wrapXMAItem(
 			}
 		}
 	}
+	var reuseKey string
+	if source := refreshMeta.SourceKey(); source != "" {
+		reuseKey = source + ":full"
+	}
 	part, err := mediadl.ReuploadFileToMatrix(ctx, mediadl.ReuploadParams{
 		AttachmentType: attachmentType,
 		URL:            bestURL,
@@ -424,6 +449,7 @@ func (mc *MessageConverter) wrapXMAItem(
 		RefreshMeta:    refreshMeta,
 		DirectMedia:    mc.DirectMedia,
 		MaxFileSize:    mc.MaxFileSize,
+		ReuseKey:       reuseKey,
 	})
 	if err != nil {
 		return nil, "reupload fail", fmt.Errorf("failed to reupload media: %w", err)

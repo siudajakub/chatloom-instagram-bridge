@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/gabriel-vasile/mimetype"
+	"github.com/rs/zerolog"
 	"go.mau.fi/util/exmime"
 	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/jsontime"
@@ -94,6 +95,10 @@ type ReuploadParams struct {
 
 	DirectMedia bool
 	MaxFileSize int64
+
+	// ReuseKey names the media item and variant (see reuse.go); messages with
+	// the same key share one upload. Empty: always upload.
+	ReuseKey string
 }
 
 func ParseExpiryFromURL(urlStr string) time.Time {
@@ -232,7 +237,25 @@ func ReuploadFileToMatrix(ctx context.Context, params ReuploadParams) (*bridgev2
 		}, nil
 	}
 
-	size, reader, err := DownloadMedia(ctx, params.MimeType, params.URL, params.MaxFileSize)
+	reuseKey := reuseCacheKey(ctx, portal, &params)
+	if reuseKey != "" {
+		cached, release := uploadReuse.acquire(ctx, reuseKey)
+		if cached != nil {
+			zerolog.Ctx(ctx).Debug().Msg("Reusing an earlier upload of the same Instagram media")
+			return cached.part(), nil
+		} else if release != nil {
+			defer release()
+		} else {
+			reuseKey = ""
+		}
+	}
+
+	sharedVideo := params.RefreshMeta.IsXMA() && params.AttachmentType == table.AttachmentTypeVideo
+	maxDownloadSize := params.MaxFileSize
+	if sharedVideo {
+		maxDownloadSize = min(maxDownloadSize, SharedVideoMaxSourceSize)
+	}
+	size, reader, err := DownloadMedia(ctx, params.MimeType, params.URL, maxDownloadSize)
 	if err != nil {
 		if errors.Is(err, ErrTooLargeFile) {
 			return nil, err
@@ -240,6 +263,31 @@ func ReuploadFileToMatrix(ctx context.Context, params ReuploadParams) (*bridgev2
 		return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
 	}
 	defer reader.Close()
+	if sharedVideo {
+		sourceReader := reader
+		compressedSize, compressed, compressErr := compressSharedVideoWaiting(ctx, sourceReader, size, maxDownloadSize)
+		_ = sourceReader.Close()
+		if compressErr == nil {
+			size, reader = compressedSize, compressed
+			defer reader.Close()
+			params.MimeType = "video/mp4"
+			params.FileName = strings.TrimSuffix(params.FileName, path.Ext(params.FileName)) + ".mp4"
+			needMime = false
+		} else if ctx.Err() != nil {
+			return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaConvertFailed, compressErr)
+		} else {
+			// A shared reel that arrives in a chat must not be lost because the
+			// converter failed: bridge the original file as before compression.
+			size, reader, err = DownloadMedia(ctx, params.MimeType, params.URL, params.MaxFileSize)
+			if err != nil {
+				if errors.Is(err, ErrTooLargeFile) {
+					return nil, err
+				}
+				return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
+			}
+			defer reader.Close()
+		}
+	}
 	content.Info.Size = int(size)
 	needVoiceConvert := params.AttachmentType == table.AttachmentTypeAudio && params.MimeType != "audio/ogg" && ffmpeg.Supported()
 	needImageSize := (params.Width == 0 || params.Height == 0) &&
@@ -306,10 +354,34 @@ func ReuploadFileToMatrix(ctx context.Context, params ReuploadParams) (*bridgev2
 		return nil, err
 	}
 	fillMetadata()
-	return &bridgev2.ConvertedMessagePart{
+	part := &bridgev2.ConvertedMessagePart{
 		Type:       eventType,
 		Content:    content,
 		Extra:      extra,
 		DBMetadata: &metaid.MessageMetadata{},
-	}, nil
+	}
+	if reuseKey != "" {
+		uploadReuse.put(reuseKey, part)
+	}
+	return part, nil
 }
+
+// compressSharedVideoWaiting retries while the single converter is busy, so
+// several reels arriving together are compressed one after another. Busy is
+// reported before the source is read, so the same reader can be retried.
+func compressSharedVideoWaiting(ctx context.Context, source io.Reader, size, maxSize int64) (int64, io.ReadCloser, error) {
+	deadline := time.Now().Add(sharedVideoBusyWait)
+	for {
+		n, reader, err := CompressSharedVideo(ctx, source, size, maxSize)
+		if !errors.Is(err, ErrSharedVideoCompressionBusy) || time.Now().After(deadline) {
+			return n, reader, err
+		}
+		select {
+		case <-ctx.Done():
+			return 0, nil, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+var sharedVideoBusyWait = 2 * time.Minute
