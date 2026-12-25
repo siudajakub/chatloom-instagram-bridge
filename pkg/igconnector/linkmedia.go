@@ -14,9 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"maunium.net/go/mautrix/bridgev2"
+
 	"go.mau.fi/mautrix-meta/pkg/messagix/responses"
 	"go.mau.fi/mautrix-meta/pkg/msgconv/mediadl"
-	"maunium.net/go/mautrix/bridgev2"
 )
 
 var linkMediaGate = make(chan struct{}, 2)
@@ -144,34 +145,34 @@ func (ic *IGConnector) registerLinkMedia() {
 		case linkMediaGate <- struct{}{}:
 			defer func() { <-linkMediaGate }()
 		default:
-			http.Error(w, "busy", 429)
+			http.Error(w, "busy", http.StatusTooManyRequests)
 			return
 		}
 		// The existing provisioning middleware authenticates the Matrix user.
 		user := prov.GetUser(r)
 		if user == nil {
-			http.Error(w, "authentication required", 401)
+			http.Error(w, "authentication required", http.StatusUnauthorized)
 			return
 		}
 		var client *IGClient
 		for _, login := range user.GetUserLogins() {
 			if c, ok := login.Client.(*IGClient); ok && c.Client != nil {
 				if client != nil {
-					http.Error(w, "ambiguous Instagram login", 409)
+					http.Error(w, "ambiguous Instagram login", http.StatusConflict)
 					return
 				}
 				client = c
 			}
 		}
 		if client == nil {
-			http.Error(w, "Instagram login required", 403)
+			http.Error(w, "Instagram login required", http.StatusForbidden)
 			return
 		}
 		var req linkMediaRequest
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&req) != nil {
-			http.Error(w, "invalid request", 400)
+			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
 		timeout := 20 * time.Second
@@ -185,7 +186,7 @@ func (ic *IGConnector) registerLinkMedia() {
 		r = r.WithContext(ctx)
 		target, err := parseLinkMedia(req.URL)
 		if err != nil {
-			http.Error(w, "unsupported permalink", 400)
+			http.Error(w, "unsupported permalink", http.StatusBadRequest)
 			return
 		}
 		items, err := client.linkMediaItems(r.Context(), target)
@@ -210,11 +211,11 @@ func (ic *IGConnector) registerLinkMedia() {
 				}
 			}
 
-			http.Error(w, "Instagram media unavailable", 502)
+			http.Error(w, "Instagram media unavailable", http.StatusBadGateway)
 			return
 		}
 		if len(items) > 128 || req.Index < 0 || req.Index >= len(items) {
-			http.Error(w, "invalid media index", 400)
+			http.Error(w, "invalid media index", http.StatusBadRequest)
 			return
 		}
 		type asset struct {
@@ -240,7 +241,7 @@ func (ic *IGConnector) registerLinkMedia() {
 			}
 			if urls[i] == "" {
 				w.Header().Set("X-Chatloom-Error", "missing_asset_url")
-				http.Error(w, "media unavailable", 502)
+				http.Error(w, "media unavailable", http.StatusBadGateway)
 				return
 			}
 			assets[i] = a
@@ -258,7 +259,7 @@ func (ic *IGConnector) registerLinkMedia() {
 		}
 		if mime == "video/mp4" && !mediadl.SharedVideoCompressionAvailable() {
 			w.Header().Set("X-Chatloom-Error", "compression_unavailable")
-			http.Error(w, "video compression unavailable", 503)
+			http.Error(w, "video compression unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		maxSourceSize := min(ic.MsgConv.MaxFileSize, mediadl.SharedVideoMaxSize)
@@ -267,12 +268,12 @@ func (ic *IGConnector) registerLinkMedia() {
 		}
 		size, reader, err := mediadl.DownloadMedia(r.Context(), mime, urls[req.Index], maxSourceSize)
 		if err != nil {
-			http.Error(w, "download failed", 502)
+			http.Error(w, "download failed", http.StatusBadGateway)
 			return
 		}
 		defer reader.Close()
 		if size < 1 || size > maxSourceSize {
-			http.Error(w, "media too large", 413)
+			http.Error(w, "media too large", http.StatusRequestEntityTooLarge)
 			return
 		}
 		if mime == "video/mp4" {
@@ -293,7 +294,7 @@ func (ic *IGConnector) registerLinkMedia() {
 		}
 		data, err := io.ReadAll(io.LimitReader(reader, size+1))
 		if err != nil || int64(len(data)) != size {
-			http.Error(w, "incomplete media", 502)
+			http.Error(w, "incomplete media", http.StatusBadGateway)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
